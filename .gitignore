@@ -1,0 +1,8 @@
+# python (audio-to-speech transcription server)
+.venv/
+__pycache__/
+*.pyc
+
+# os / editor
+.DS_Store
+.idea/
