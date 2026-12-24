@@ -5,6 +5,99 @@ import { transcribe, transcribeAudioChunk } from '../utils/ai.utils';
 
 const CHUNK_SIZE = 32000 * 2;
 
+type Recorder = {
+  command: string;
+  args: string[];
+  /** human readable name used in error messages */
+  label: string;
+};
+
+/** Looks a binary up on PATH (PATHEXT aware on Windows). */
+function findExecutable(name: string): string | null {
+  const rawPath = process.env.PATH ?? "";
+  const separator = process.platform === "win32" ? ";" : ":";
+  const extensions =
+    process.platform === "win32"
+      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";")
+      : [""];
+
+  for (const directory of rawPath.split(separator)) {
+    if (!directory) continue;
+
+    for (const extension of extensions) {
+      const candidate = path.join(directory, `${name}${extension.toLowerCase()}`);
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      } catch {
+        // keep looking
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Picks a recorder that can stream 16kHz mono s16le PCM to stdout, which is
+ * what the chunked transcription path expects.
+ */
+function resolveRecorder(): Recorder | null {
+  const isWsl = process.platform === "win32" || Boolean(process.env.WSL_DISTRO_NAME);
+
+  if (isWsl) {
+    return findExecutable("sox")
+      ? { command: "sox", args: ["-t", "waveaudio", "default", "-t", "wav", "-r", "16000", "-c", "1", "-b", "16", "-"], label: "sox" }
+      : null;
+  }
+
+  if (process.platform === "darwin") {
+    if (findExecutable("sox")) {
+      return { command: "sox", args: ["-t", "coreaudio", "default", "-t", "wav", "-r", "16000", "-c", "1", "-b", "16", "-"], label: "sox" };
+    }
+    if (findExecutable("ffmpeg")) {
+      return { command: "ffmpeg", args: ["-hide_banner", "-loglevel", "error", "-f", "avfoundation", "-i", ":0", "-ar", "16000", "-ac", "1", "-f", "s16le", "-"], label: "ffmpeg" };
+    }
+    return null;
+  }
+
+  // linux / bsd: PulseAudio first, then ffmpeg, then ALSA, then sox
+  if (findExecutable("parec")) {
+    return { command: "parec", args: ["--format=s16le", "--rate=16000", "--channels=1"], label: "parec" };
+  }
+  if (findExecutable("ffmpeg")) {
+    return { command: "ffmpeg", args: ["-hide_banner", "-loglevel", "error", "-f", "pulse", "-i", "default", "-ar", "16000", "-ac", "1", "-f", "s16le", "-"], label: "ffmpeg" };
+  }
+  if (findExecutable("arecord")) {
+    return { command: "arecord", args: ["-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"], label: "arecord" };
+  }
+  if (findExecutable("sox")) {
+    return { command: "sox", args: ["-t", "alsa", "default", "-t", "wav", "-r", "16000", "-c", "1", "-b", "16", "-"], label: "sox" };
+  }
+
+  return null;
+}
+
+/** Install hint shown when nothing can capture audio. */
+function recorderInstallHint(): string {
+  if (process.platform === "darwin") return "brew install sox";
+  if (process.platform === "win32" || process.env.WSL_DISTRO_NAME) return "install SoX (sox) and make sure it is on PATH";
+  return "sudo apt install pulseaudio-utils   (provides parec)";
+}
+
+/** What the TUI checks before it starts recording. */
+export function voicePreflight(): { ok: boolean; problems: string[] } {
+  const problems: string[] = [];
+
+  if (!resolveRecorder()) {
+    problems.push(
+      `No audio recorder found on PATH. Install one with:\n      ${recorderInstallHint()}\n      (sox / parec / ffmpeg / arecord all work)`
+    );
+  }
+
+  return { ok: problems.length === 0, problems };
+}
+
 class AudioManager {
   private static instance: AudioManager;
   private soxProcess: ChildProcess | null = null;
@@ -14,6 +107,8 @@ class AudioManager {
 
   public fileName: string = '';
   private transcript: string = "";
+  private lastError: string | null = null;
+  private recorderLabel = "";
 
   private constructor() {}
 
@@ -41,6 +136,7 @@ class AudioManager {
       return;
     }
 
+    this.lastError = null;
     this.transcript = "";
     this.audioBuffer = [];
     this.totalAudioBytes = 0;
@@ -49,34 +145,31 @@ class AudioManager {
     // Create a new file for every recording
     this.fileName = this.getCurrAudioFile();
 
-    // console.log('\n\nSPEAK...');
+    const recorder = resolveRecorder();
 
-    this.soxProcess = spawn('sox', [
-      '-t',
-      'waveaudio',
-      'default',
+    if (!recorder) {
+      this.lastError = `no recorder on PATH — ${recorderInstallHint()}`;
+      console.error(`[voice] ${this.lastError}`);
+      return;
+    }
 
-      // Output format
-      '-t',
-      'wav',
+    this.recorderLabel = recorder.label;
 
-      // Audio configuration
-      '-r',
-      '16000',
-      '-c',
-      '1',
-      '-b',
-      '16',
+    this.soxProcess = spawn(recorder.command, recorder.args);
 
-      // Output to stdout
-      "-",
+    this.soxProcess.stderr?.on('data', (error: Buffer) => {
+      const text = error.toString().trim();
+      if (text) this.lastError = text.split("\n")[0] ?? text;
+    });
 
-      // // Output file
-      // this.fileName,
-    ]);
-
-    this.soxProcess.stderr?.on('data', (error) => {
-      // console.log("ERROR", error);
+    this.soxProcess.on('error', (error: NodeJS.ErrnoException) => {
+      // keep this to one line: a missing binary used to dump a full stack trace
+      this.lastError =
+        error.code === "ENOENT"
+          ? `${recorder.label} disappeared from PATH — ${recorderInstallHint()}`
+          : `${recorder.label} failed: ${error.message}`;
+      console.error(`[voice] ${this.lastError}`);
+      this.soxProcess = null;
     });
 
     this.soxProcess.stdout?.on(
@@ -110,13 +203,7 @@ class AudioManager {
       }
     );
     
-    this.soxProcess.on('error', (error) => {
-      console.error('SoX process error:', error);
-      this.soxProcess = null;
-    });
-
-    this.soxProcess.on('close', (code) => {
-      // console.log(`SoX process exited with code: ${code}`);
+    this.soxProcess.on('close', () => {
       this.soxProcess = null;
     });
   }
@@ -124,31 +211,43 @@ class AudioManager {
   private async processAudioChunk(audio: Buffer) {
     try {
       const result = await transcribeAudioChunk(audio);
+      const text = (result as { content?: string })?.content ?? "";
 
-      console.log("CHUNKS", result.content);
-
-      this.transcript += result.content;
+      this.transcript += text;
     } catch (error) {
-      console.error("STT ERROR:", error);
+      const message = error instanceof Error ? error.message : String(error);
+      this.lastError = `transcription failed: ${message}`;
+      console.error(`[voice] ${this.lastError}`);
     }
   }
   
+  /** Last recorder/transcription failure, or null. */
+  public getLastError(): string | null {
+    return this.lastError;
+  }
+
   public async stopRecording() {
     if (!this.soxProcess) {
-      return;
+      return this.transcript;
     }
 
     const process = this.soxProcess;
 
-    // 1. Stop microphone / SoX
-    await new Promise<void>((resolve, reject) => {
-      process.once('close', () => {
-        resolve();
-      });
+    // 1. Stop microphone / recorder
+    await new Promise<void>((resolve) => {
+      const done = () => resolve();
 
-      process.once('error', reject);
+      process.once('close', done);
 
-      process.kill('SIGINT');
+      // never hang the TUI if the recorder is already gone
+      const timer = setTimeout(done, 3000);
+
+      try {
+        process.kill('SIGINT');
+      } catch {
+        clearTimeout(timer);
+        done();
+      }
     });
 
     this.soxProcess = null;
@@ -182,11 +281,6 @@ class AudioManager {
     );
 
     // 4. Everything is done
-    console.log(
-      "FINAL TRANSCRIPT:",
-      this.transcript
-    );
-
     return this.transcript;
   }
   
