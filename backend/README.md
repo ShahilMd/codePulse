@@ -1,4 +1,4 @@
-# CodePulse (ai-agent-cli)
+# CodePulse 
 
 A terminal agent with a TUI front end. Models come from **OpenRouter's free tier** by default (plus direct OpenAI / Gemini if you set those keys).
 

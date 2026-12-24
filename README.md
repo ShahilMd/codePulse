@@ -1,4 +1,4 @@
-# CodePulse (ai-agent-cli)
+# CodePulse
 
 A terminal AI coding agent that plans tasks, asks clarifying questions, runs bash commands, and edits code inside a sandboxed project workspace — with an interactive terminal UI (OpenTUI + React), pluggable providers, and persistent project memory.
 
