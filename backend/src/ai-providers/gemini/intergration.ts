@@ -1,49 +1,54 @@
-import { GoogleGenAI, } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { wrapGoogleGenAI } from "neatlogs";
 import type { FunctionCall, MultiProvidersPayload, MultiProvidersResponse } from "../../types";
 
-
-export async function geminiIntegration(data: MultiProvidersPayload): Promise<MultiProvidersResponse> {  
+export async function geminiIntegration(data: MultiProvidersPayload): Promise<MultiProvidersResponse> {
   if (data.provider !== "gemini") throw new Error("satisfying TS");
-  
-  const { contents, model, config }= data;
-  
+
+  const { contents, model, config, onDelta, signal } = data;
+
   const client = wrapGoogleGenAI(new GoogleGenAI({}));
-  
+
   const stream = await client.models.generateContentStream({
-    contents, 
-    model, 
-    config
+    contents,
+    model,
+    config: { ...config, ...(signal ? { abortSignal: signal } : {}) },
   });
-  
+
   let totalToken = 0;
-  let toolToCall: FunctionCall | undefined;
-  let streamingText: string | undefined;
-  let moreFunctionCall: boolean = false;
+  const toolCalls: FunctionCall[] = [];
+  let streamingText = "";
   let thoughtSignature: string | undefined;
-  
+
   for await (const event of stream) {
-    thoughtSignature = event?.candidates?.[0]?.content?.parts?.[0]?.thoughtSignature
+    const parts = event?.candidates?.[0]?.content?.parts ?? [];
 
     if (event.usageMetadata && typeof event.usageMetadata.totalTokenCount === "number") {
-      totalToken += event.usageMetadata?.totalTokenCount
+      totalToken += event.usageMetadata.totalTokenCount;
     }
-    
-    if (event?.candidates?.[0]?.content?.parts?.[0]?.functionCall) {
-      toolToCall = event?.candidates?.[0]?.content?.parts?.[0]?.functionCall;                
-      moreFunctionCall = true;
-    } else if (!moreFunctionCall && typeof event?.candidates?.[0]?.content?.parts?.[0]?.text === "string" && !event?.candidates?.[0]?.content?.parts?.[0]?.text.includes("non-text")) {
-      streamingText += event?.candidates?.[0]?.content?.parts?.[0]?.text
+
+    for (const part of parts) {
+      if (part.thoughtSignature) thoughtSignature = part.thoughtSignature;
+
+      if (part.functionCall) {
+        toolCalls.push(part.functionCall as unknown as FunctionCall);
+      } else if (
+        typeof part.text === "string" &&
+        !part.text.includes("non-text") &&
+        toolCalls.length === 0
+      ) {
+        streamingText += part.text;
+        onDelta?.(part.text);
+      }
     }
   }
-  
+
   return {
-    // provider: "gemini",
-    moreFunctionCall,
+    moreFunctionCall: toolCalls.length > 0,
     streamingText,
-    toolToCall,
+    toolToCall: toolCalls[0],
+    toolCalls,
     totalToken,
-    thoughtSignature
-  }
-  
+    thoughtSignature,
+  };
 }
